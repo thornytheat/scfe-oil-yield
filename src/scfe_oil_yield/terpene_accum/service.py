@@ -111,6 +111,7 @@ class TerpeneGradientAccumulator:
         generation: int,
         attenuation_by_vessel: Mapping[str, float] | None = None,
         arbitration: AnomalyArbitrationReport | None = None,
+        confidence_by_sample: Mapping[str, Decimal] | None = None,
     ) -> int:
         """Buffer exact per-sample gradients for one micro slice under generation fence."""
         if generation != self._generation_fence:
@@ -127,6 +128,7 @@ class TerpeneGradientAccumulator:
         with localcontext() as ctx:
             ctx.prec = GRAD_DECIMAL_PREC
             ridge = _dec(self._config.ridge_penalty)
+            one = Decimal("1")
             for reading in readings:
                 if (
                     not reading.active
@@ -143,7 +145,11 @@ class TerpeneGradientAccumulator:
                 if factor <= 0:
                     continue
 
-                eff_weight = _dec(reading.feedstock_kg) * factor
+                confidence = one
+                if confidence_by_sample is not None:
+                    confidence = confidence_by_sample.get(reading.sample_id, one)
+                confidence = max(Decimal(0), min(one, _dec(confidence)))
+                eff_weight = _dec(reading.feedstock_kg) * factor * confidence
                 feats = self._scaled_features(reading)
                 pred = _pairwise_dec_sum(
                     [w * f for w, f in zip(self._weights, feats)]
@@ -269,6 +275,25 @@ class TerpeneGradientAccumulator:
             updated_weights=self.weights,
             rejected_stale_count=stale_count,
         )
+
+    def restore_persisted_state(
+        self,
+        generation: int,
+        step_index: int,
+        weights: Sequence[float],
+    ) -> None:
+        """Rebuild in-memory model state from the SQLite checkpoint after a restart."""
+        if generation < self._generation_fence:
+            raise ValueError("restored generation cannot move behind the current fence")
+        restored = tuple(_dec(w) for w in weights)
+        if len(restored) != 4:
+            raise ValueError("persisted model weights must contain exactly four components")
+        self._pending.clear()
+        self._rejected_stale = 0
+        self._generation_fence = int(generation)
+        self._step_index = int(step_index)
+        self._weights = restored
+        self._weight_snapshots = {self._step_index: self._weights, 0: self._weight_snapshots[0]}
 
     def reset_on_fence_change(
         self,

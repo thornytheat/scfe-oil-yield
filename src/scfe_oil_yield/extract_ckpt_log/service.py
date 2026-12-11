@@ -4,15 +4,21 @@ from __future__ import annotations
 
 from decimal import Decimal, localcontext
 import hashlib
+import json
 import sqlite3
 import threading
 import time
+from typing import Any, Sequence
 
 from .contracts import (
     CommitResult,
     EpochCheckpoint,
+    ModelStateRecord,
+    ReceiptRecord,
     RetractionAuditRecord,
     RollbackResult,
+    StagedBatchRecord,
+    StagedReadingRecord,
     VesselCommitRecord,
 )
 
@@ -78,6 +84,33 @@ class ExtractCheckpointLog:
                     "retracted_yield_str TEXT NOT NULL, retracted_weight_str TEXT NOT NULL,"
                     "created_at_ms INTEGER NOT NULL);"
                 )
+                self._conn.execute(
+                    "CREATE TABLE IF NOT EXISTS staged_batches ("
+                    "batch_id TEXT PRIMARY KEY, window_cutoff_ms INTEGER NOT NULL,"
+                    "created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL);"
+                )
+                self._conn.execute(
+                    "CREATE TABLE IF NOT EXISTS staged_readings ("
+                    "batch_id TEXT NOT NULL, sample_id TEXT NOT NULL, vessel_id TEXT NOT NULL,"
+                    "sample_ts_ms INTEGER NOT NULL, revision INTEGER NOT NULL, payload_json TEXT NOT NULL,"
+                    "PRIMARY KEY (batch_id, sample_id));"
+                )
+                self._conn.execute(
+                    "CREATE TABLE IF NOT EXISTS booked_samples ("
+                    "sample_id TEXT PRIMARY KEY, batch_id TEXT NOT NULL, commit_id INTEGER NOT NULL,"
+                    "booked_at_ms INTEGER NOT NULL);"
+                )
+                self._conn.execute(
+                    "CREATE TABLE IF NOT EXISTS request_receipts ("
+                    "idempotency_key TEXT PRIMARY KEY, kind TEXT NOT NULL, batch_id TEXT NOT NULL,"
+                    "status_code INTEGER NOT NULL, response_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL);"
+                )
+                self._conn.execute(
+                    "CREATE TABLE IF NOT EXISTS model_state ("
+                    "singleton INTEGER PRIMARY KEY CHECK (singleton = 1),"
+                    "generation INTEGER NOT NULL, step_index INTEGER NOT NULL,"
+                    "weights_json TEXT NOT NULL, updated_at_ms INTEGER NOT NULL);"
+                )
                 if self._conn.execute("SELECT COUNT(*) AS cnt FROM extract_epochs;").fetchone()["cnt"] == 0:
                     digest = self._compute_digest(0, 0, "0", "0", 0)
                     self._conn.execute(
@@ -128,6 +161,292 @@ class ExtractCheckpointLog:
         """Return the monotonically increasing generation fence."""
         with self._lock:
             return self._max_gen()
+
+    # ------------------------------------------------------------------
+    # Idempotent request receipts (survive process restarts)
+    # ------------------------------------------------------------------
+
+    def get_receipt(self, idempotency_key: str) -> ReceiptRecord | None:
+        """Return the persisted terminal response for an idempotency key, if any."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM request_receipts WHERE idempotency_key = ?;",
+                (idempotency_key,),
+            ).fetchone()
+            if row is None:
+                return None
+            return ReceiptRecord(
+                idempotency_key=str(row["idempotency_key"]),
+                kind=str(row["kind"]),
+                batch_id=str(row["batch_id"]),
+                status_code=int(row["status_code"]),
+                response_json=str(row["response_json"]),
+                created_at_ms=int(row["created_at_ms"]),
+            )
+
+    def save_receipt(
+        self,
+        idempotency_key: str,
+        kind: str,
+        batch_id: str,
+        status_code: int,
+        response: dict[str, Any],
+    ) -> None:
+        """Persist a terminal response so retries replay the exact original receipt."""
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO request_receipts"
+                "(idempotency_key, kind, batch_id, status_code, response_json, created_at_ms)"
+                "VALUES (?, ?, ?, ?, ?, ?);",
+                (
+                    idempotency_key,
+                    kind,
+                    batch_id,
+                    int(status_code),
+                    json.dumps(response, ensure_ascii=False, sort_keys=True),
+                    _now_ms(),
+                ),
+            )
+
+    # ------------------------------------------------------------------
+    # Open multi-shard reporting batches
+    # ------------------------------------------------------------------
+
+    def get_staged_batch(self, batch_id: str) -> StagedBatchRecord | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT b.*, COUNT(s.sample_id) AS staged_count FROM staged_batches b"
+                " LEFT JOIN staged_readings s ON s.batch_id = b.batch_id"
+                " WHERE b.batch_id = ? GROUP BY b.batch_id;",
+                (batch_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            return StagedBatchRecord(
+                batch_id=str(row["batch_id"]),
+                window_cutoff_ms=int(row["window_cutoff_ms"]),
+                created_at_ms=int(row["created_at_ms"]),
+                updated_at_ms=int(row["updated_at_ms"]),
+                staged_count=int(row["staged_count"]),
+            )
+
+    def list_staged_batches(self) -> list[StagedBatchRecord]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT b.*, COUNT(s.sample_id) AS staged_count FROM staged_batches b"
+                " LEFT JOIN staged_readings s ON s.batch_id = b.batch_id"
+                " GROUP BY b.batch_id ORDER BY b.created_at_ms ASC;"
+            ).fetchall()
+            return [
+                StagedBatchRecord(
+                    batch_id=str(r["batch_id"]),
+                    window_cutoff_ms=int(r["window_cutoff_ms"]),
+                    created_at_ms=int(r["created_at_ms"]),
+                    updated_at_ms=int(r["updated_at_ms"]),
+                    staged_count=int(r["staged_count"]),
+                )
+                for r in rows
+            ]
+
+    def stage_readings(
+        self,
+        batch_id: str,
+        window_cutoff_ms: int,
+        readings: Sequence[dict[str, Any]],
+    ) -> StagedBatchRecord:
+        """Create/open a staged batch and upsert readings keeping the highest revision."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                now = _now_ms()
+                self._conn.execute(
+                    "INSERT INTO staged_batches (batch_id, window_cutoff_ms, created_at_ms, updated_at_ms)"
+                    " VALUES (?, ?, ?, ?) ON CONFLICT(batch_id) DO UPDATE SET"
+                    " window_cutoff_ms = excluded.window_cutoff_ms, updated_at_ms = excluded.updated_at_ms;",
+                    (batch_id, int(window_cutoff_ms), now, now),
+                )
+                for item in readings:
+                    sample_id = str(item["sample_id"])
+                    revision = int(item["revision"])
+                    existing = self._conn.execute(
+                        "SELECT revision FROM staged_readings WHERE batch_id = ? AND sample_id = ?;",
+                        (batch_id, sample_id),
+                    ).fetchone()
+                    if existing is not None and int(existing["revision"]) >= revision:
+                        continue
+                    self._conn.execute(
+                        "INSERT INTO staged_readings"
+                        "(batch_id, sample_id, vessel_id, sample_ts_ms, revision, payload_json)"
+                        " VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(batch_id, sample_id) DO UPDATE SET"
+                        " vessel_id = excluded.vessel_id, sample_ts_ms = excluded.sample_ts_ms,"
+                        " revision = excluded.revision, payload_json = excluded.payload_json;",
+                        (
+                            batch_id,
+                            sample_id,
+                            str(item["vessel_id"]),
+                            int(item["sample_ts_ms"]),
+                            revision,
+                            json.dumps(item, ensure_ascii=False, sort_keys=True),
+                        ),
+                    )
+                self._conn.execute("COMMIT;")
+            except Exception:
+                self._conn.execute("ROLLBACK;")
+                raise
+            staged = self.get_staged_batch(batch_id)
+            assert staged is not None
+            return staged
+
+    def get_staged_readings(self, batch_id: str) -> list[StagedReadingRecord]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM staged_readings WHERE batch_id = ? ORDER BY vessel_id, sample_ts_ms, sample_id;",
+                (batch_id,),
+            ).fetchall()
+            return [
+                StagedReadingRecord(
+                    batch_id=str(r["batch_id"]),
+                    sample_id=str(r["sample_id"]),
+                    vessel_id=str(r["vessel_id"]),
+                    sample_ts_ms=int(r["sample_ts_ms"]),
+                    revision=int(r["revision"]),
+                    payload_json=str(r["payload_json"]),
+                )
+                for r in rows
+            ]
+
+    def list_booked_sample_ids(self, sample_ids: Sequence[str]) -> set[str]:
+        """Return the subset of sample ids that have already been booked into the ledger."""
+        if not sample_ids:
+            return set()
+        with self._lock:
+            placeholders = ",".join("?" for _ in sample_ids)
+            rows = self._conn.execute(
+                f"SELECT sample_id FROM booked_samples WHERE sample_id IN ({placeholders});",
+                tuple(sample_ids),
+            ).fetchall()
+            return {str(r["sample_id"]) for r in rows}
+
+    def commit_exists(self, idempotency_key: str) -> bool:
+        """Indexed existence check for a ledger-level commit idempotency key."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM vessel_commits WHERE idempotency_key = ? LIMIT 1;",
+                (idempotency_key,),
+            ).fetchone()
+            return row is not None
+
+    def finalize_batch(
+        self,
+        batch_id: str,
+        vessel_id: str,
+        sample_count: int,
+        yield_delta_str: str,
+        weight_delta_str: str,
+        gradient_norm: float,
+        state_digest: str,
+        booked_sample_ids: Sequence[str],
+        idempotency_key: str,
+        expected_epoch: int | None,
+    ) -> CommitResult:
+        """Atomically book new samples, append an epoch, and mark the batch consumed."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                head = self._active_head()
+                target_epoch = head.epoch_id if expected_epoch is None else int(expected_epoch)
+                if head.epoch_id != target_epoch:
+                    self._conn.execute("ROLLBACK;")
+                    return CommitResult(
+                        False, False, head.epoch_id, self._max_gen(), None,
+                        f"epoch_mismatch: expected={target_epoch}, active={head.epoch_id}",
+                    )
+
+                already = self.list_booked_sample_ids(list(booked_sample_ids))
+                fresh_ids = [sid for sid in booked_sample_ids if sid not in already]
+
+                next_epoch, next_gen = head.epoch_id + 1, self._max_gen() + 1
+                new_yield = _dec_op(head.active_yield_sum_str, yield_delta_str, +1)
+                new_weight = _dec_op(head.active_weight_sum_str, weight_delta_str, +1)
+                new_count = head.active_sample_count + int(sample_count)
+                digest = state_digest or self._compute_digest(
+                    next_epoch, next_gen, new_yield, new_weight, new_count
+                )
+                now = _now_ms()
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO extract_epochs VALUES (?, ?, 'active', ?, ?, ?, ?, ?, ?);",
+                    (next_epoch, next_gen, new_yield, new_weight, new_count,
+                     float(gradient_norm), digest, now),
+                )
+                with localcontext() as ctx:
+                    ctx.prec = DECIMAL_PRECISION
+                    y_norm = _format_dec(Decimal(yield_delta_str))
+                    w_norm = _format_dec(Decimal(weight_delta_str))
+                cur = self._conn.execute(
+                    "INSERT INTO vessel_commits (idempotency_key, epoch_id, generation, vessel_id,"
+                    "sample_count, yield_delta_str, weight_delta_str, retracted, created_at_ms)"
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?);",
+                    (idempotency_key, next_epoch, next_gen, vessel_id, int(sample_count),
+                     y_norm, w_norm, now),
+                )
+                commit_id = int(cur.lastrowid)
+                for sid in fresh_ids:
+                    self._conn.execute(
+                        "INSERT OR IGNORE INTO booked_samples"
+                        "(sample_id, batch_id, commit_id, booked_at_ms) VALUES (?, ?, ?, ?);",
+                        (sid, batch_id, commit_id, now),
+                    )
+                self._conn.execute("DELETE FROM staged_readings WHERE batch_id = ?;", (batch_id,))
+                self._conn.execute("DELETE FROM staged_batches WHERE batch_id = ?;", (batch_id,))
+                self._conn.execute("COMMIT;")
+                return CommitResult(True, False, next_epoch, next_gen, commit_id)
+            except Exception:
+                self._conn.execute("ROLLBACK;")
+                raise
+
+    def delete_staged_batch(self, batch_id: str) -> None:
+        """Drop an open staged batch without booking anything (e.g. fully-duplicate close)."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                self._conn.execute("DELETE FROM staged_readings WHERE batch_id = ?;", (batch_id,))
+                self._conn.execute("DELETE FROM staged_batches WHERE batch_id = ?;", (batch_id,))
+                self._conn.execute("COMMIT;")
+            except Exception:
+                self._conn.execute("ROLLBACK;")
+                raise
+
+    # ------------------------------------------------------------------
+    # Persisted model state (crash-safe gradient steps)
+    # ------------------------------------------------------------------
+
+    def load_model_state(self) -> ModelStateRecord | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM model_state WHERE singleton = 1;").fetchone()
+            if row is None:
+                return None
+            return ModelStateRecord(
+                generation=int(row["generation"]),
+                step_index=int(row["step_index"]),
+                weights_json=str(row["weights_json"]),
+                updated_at_ms=int(row["updated_at_ms"]),
+            )
+
+    def save_model_state(
+        self,
+        generation: int,
+        step_index: int,
+        weights: Sequence[float],
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO model_state (singleton, generation, step_index, weights_json, updated_at_ms)"
+                " VALUES (1, ?, ?, ?, ?) ON CONFLICT(singleton) DO UPDATE SET"
+                " generation = excluded.generation, step_index = excluded.step_index,"
+                " weights_json = excluded.weights_json, updated_at_ms = excluded.updated_at_ms;",
+                (int(generation), int(step_index),
+                 json.dumps(list(weights), ensure_ascii=False, sort_keys=True), _now_ms()),
+            )
 
     def commit_vessel_batch(
         self,
@@ -247,6 +566,13 @@ class ExtractCheckpointLog:
                 ).fetchone()["cnt"])
                 self._conn.execute("UPDATE extract_epochs SET status = 'rolled_back' WHERE epoch_id > ?;", (target_epoch,))
                 self._conn.execute("UPDATE vessel_commits SET retracted = 1 WHERE epoch_id > ?;", (target_epoch,))
+                # Samples booked by rolled-back commits become available again; their receipts
+                # remain on record so replays still return the original response.
+                self._conn.execute(
+                    "DELETE FROM booked_samples WHERE commit_id IN ("
+                    "SELECT commit_id FROM vessel_commits WHERE epoch_id > ?);",
+                    (target_epoch,),
+                )
 
                 ry = str(target["active_yield_sum_str"])
                 rw = str(target["active_weight_sum_str"])

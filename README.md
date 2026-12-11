@@ -45,10 +45,17 @@ The codebase organizes supercritical CO2 extraction alignment into seven physica
 | --- | --- | --- |
 | `GET` | `/healthz` | Liveness status, active epoch, and current generation fence |
 | `GET` | `/routes` | JSON descriptor of all supported endpoints |
-| `POST` | `/api/v1/extractors/commit` | Align, arbitrate, fold, and commit a vessel telemetry slice |
-| `GET` | `/api/v1/extractors/epochs` | Inspect committed epochs, vessel commits, and retraction audits |
+| `POST` | `/api/v1/extractors/commit` | Single-shot commit, or stage a piece (`batch_id`) / one-shot finalize (`batch_id` + `"finalize": true`) of a multi-shard batch |
+| `POST` | `/api/v1/extractors/batches/close` | Finalize a staged batch exactly once; retries replay the original receipt |
+| `GET` | `/api/v1/extractors/epochs` | Inspect committed epochs, vessel commits, staged batches, and retraction audits |
 | `POST` | `/api/v1/extractors/retract` | Retract a late vessel commit and advance downstream generation fences |
 | `POST` | `/api/v1/extractors/rollback` | Roll back committed epochs and isolate stale downstream accumulators |
+
+### Exactly-once reporting guarantees
+
+- Pieces of the same `batch_id` are staged durably and finalized as one canonical batch, so arbitrary sharding produces Decimal-identical confidence-weighted yields, digest, and model weights to the full batch (one gradient step total).
+- A global booked-sample registry ensures overlapping concurrent batches accept new readings before close while an already-booked reading never affects the ledger or weights again; overlaps are reported in `already_booked_sample_ids`.
+- Every terminal response is persisted as a receipt keyed by `idempotency_key`. Timeout retries and post-restart retries return the original receipt (including original `409` conflicts) and are effective exactly once; model weights and step index are reconstructed from SQLite.
 
 ## Roadmap & Phase 2 Extensions
 

@@ -13,7 +13,8 @@ from .pipeline import ExtractionAlignmentPipeline
 ROUTES_SPEC = [
     {"method": "GET", "path": "/healthz", "description": "Service liveness and ledger head check"},
     {"method": "GET", "path": "/routes", "description": "List available HTTP endpoints"},
-    {"method": "POST", "path": "/api/v1/extractors/commit", "description": "Submit vessel telemetry slice for alignment and WAL commit"},
+    {"method": "POST", "path": "/api/v1/extractors/commit", "description": "Submit vessel telemetry slice for alignment and WAL commit (single-shot or staged batch piece)"},
+    {"method": "POST", "path": "/api/v1/extractors/batches/close", "description": "Finalize a staged multi-shard reporting batch exactly once"},
     {"method": "GET", "path": "/api/v1/extractors/epochs", "description": "Query extraction epochs, commits, and retraction audit"},
     {"method": "POST", "path": "/api/v1/extractors/rollback", "description": "Roll back extraction epochs and isolate stale accumulators"},
     {"method": "POST", "path": "/api/v1/extractors/retract", "description": "Retract a late vessel commit and bump generation fence"},
@@ -59,6 +60,7 @@ class ExtractionAPIRouter:
 
         if upper_method == "POST" and path in (
             "/api/v1/extractors/commit",
+            "/api/v1/extractors/batches/close",
             "/api/v1/extractors/rollback",
             "/api/v1/extractors/retract",
         ):
@@ -71,6 +73,8 @@ class ExtractionAPIRouter:
 
             if path == "/api/v1/extractors/commit":
                 return self._handle_commit(payload)
+            if path == "/api/v1/extractors/batches/close":
+                return self._handle_batch_close(payload)
             if path == "/api/v1/extractors/rollback":
                 return self._handle_rollback(payload)
             return self._handle_retract(payload)
@@ -93,6 +97,10 @@ class ExtractionAPIRouter:
                 if payload.get("submission_generation") is None
                 else int(payload["submission_generation"])
             )
+            batch_id = (
+                None if payload.get("batch_id") is None else str(payload["batch_id"])
+            )
+            finalize = bool(payload.get("finalize", batch_id is None))
         except (KeyError, TypeError, ValueError) as exc:
             return HTTPStatus.BAD_REQUEST, {"error": f"invalid commit payload: {exc}"}
 
@@ -103,8 +111,38 @@ class ExtractionAPIRouter:
             expected_epoch=expected_epoch,
             micro_slice_size=micro_size,
             submission_generation=sub_gen,
+            batch_id=batch_id,
+            finalize=finalize,
         )
-        status = HTTPStatus.OK if result.get("accepted") else HTTPStatus.CONFLICT
+        status = int(result.pop("receipt_status_code", HTTPStatus.OK if result.get("accepted") else HTTPStatus.CONFLICT))
+        return status, result
+
+    def _handle_batch_close(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        try:
+            batch_id = str(payload["batch_id"])
+            idem_key = str(payload["idempotency_key"])
+            expected_epoch = (
+                None
+                if payload.get("expected_epoch") is None
+                else int(payload["expected_epoch"])
+            )
+            micro_size = int(payload.get("micro_slice_size", 2))
+            sub_gen = (
+                None
+                if payload.get("submission_generation") is None
+                else int(payload["submission_generation"])
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            return HTTPStatus.BAD_REQUEST, {"error": f"invalid close payload: {exc}"}
+
+        result = self._pipeline.close_reporting_batch(
+            batch_id=batch_id,
+            idempotency_key=idem_key,
+            expected_epoch=expected_epoch,
+            micro_slice_size=micro_size,
+            submission_generation=sub_gen,
+        )
+        status = int(result.pop("receipt_status_code", HTTPStatus.OK if result.get("accepted") else HTTPStatus.CONFLICT))
         return status, result
 
     def _handle_rollback(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:

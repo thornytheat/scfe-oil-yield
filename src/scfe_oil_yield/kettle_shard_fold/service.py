@@ -11,6 +11,7 @@ from scfe_oil_yield.vessel_batch_feed.contracts import VesselReading
 from .contracts import FoldedYieldReport, KettleBucket
 
 DECIMAL_CONTEXT_PREC = 34
+ONE = Decimal("1")
 
 
 def _normalize_dec_str(value: Decimal) -> str:
@@ -79,8 +80,14 @@ class KettleShardFoldService:
         self,
         readings: Sequence[VesselReading],
         attenuation_by_vessel: Mapping[str, float] | None = None,
+        confidence_by_sample: Mapping[str, Decimal] | None = None,
     ) -> FoldedYieldReport:
-        """Fold active readings into exact per-kettle and fleet Decimal totals."""
+        """Fold active readings into exact per-kettle and fleet Decimal totals.
+
+        ``confidence_by_sample`` optionally carries shard-invariant per-sample confidence
+        factors (un-normalized, in [0, 1]); when absent every sample defaults to 1.0 so the
+        historical feedstock-only weighting is preserved.
+        """
         active = sorted(
             (
                 r
@@ -120,7 +127,13 @@ class KettleShardFoldService:
                 item_weights: list[Decimal] = []
                 item_yields: list[Decimal] = []
                 for reading in vessel_items:
-                    eff_weight = _to_dec(reading.feedstock_kg) * vessel_factor
+                    confidence = ONE
+                    if confidence_by_sample is not None:
+                        confidence = confidence_by_sample.get(reading.sample_id, ONE)
+                    confidence = max(Decimal(0), min(ONE, _to_dec(confidence)))
+                    eff_weight = (
+                        _to_dec(reading.feedstock_kg) * vessel_factor * confidence
+                    )
                     eff_yield = eff_weight * _to_dec(reading.oil_yield_pct)
                     item_weights.append(eff_weight)
                     item_yields.append(eff_yield)

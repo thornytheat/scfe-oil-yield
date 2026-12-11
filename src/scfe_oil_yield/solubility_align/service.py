@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from decimal import Decimal, localcontext
 import math
-from typing import Sequence
+from typing import Mapping, Sequence
 
 from scfe_oil_yield.vessel_batch_feed.contracts import VesselReading
 
@@ -17,6 +17,13 @@ from .contracts import (
 PRECISION_DIGITS = 34
 ZERO_STD_EPS = 1e-12
 UNDERFLOW_EXP_FLOOR = -700.0
+# Floor for un-normalized intrinsic confidence factors: exp(-700) is still a positive
+# finite Decimal while matching the log-domain underflow guard used by softmax weights.
+INTRINSIC_CONFIDENCE_FLOOR = -700.0
+# Confidence factors are quantized to 18 fractional digits so that feedstock * factor *
+# yield products and their pairwise sums stay well inside the 34-digit Decimal context,
+# keeping tree reductions exactly associative across arbitrary shard topologies.
+INTRINSIC_CONFIDENCE_QUANTUM = Decimal("1e-18")
 
 
 class SolubilityAlignmentService:
@@ -235,3 +242,53 @@ class SolubilityAlignmentService:
             max_raw_logit=max_logit,
             log_partition=log_partition,
         )
+
+    def intrinsic_confidence_factor(self, reading: VesselReading) -> Decimal:
+        """Return a shard-invariant confidence factor for one reading.
+
+        The factor is ``exp(-0.5 * deviation_sq)`` computed in 34-digit Decimal arithmetic
+        from each reading's own standardized coordinates relative to deterministic global
+        channel anchors. Because no normalization across sibling readings is performed,
+        splitting a batch into arbitrary shards leaves every per-sample factor unchanged,
+        so confidence-weighted yields and gradient contributions stay identical to the
+        full-batch reduction.
+        """
+        deviation_sq = Decimal("0")
+        with localcontext() as ctx:
+            ctx.prec = PRECISION_DIGITS
+            for attr_name, (_, alias), coeff in (
+                ("co2_density_kg_m3", self.CHANNELS[0], Decimal("0.35")),
+                ("pressure_mpa", self.CHANNELS[1], Decimal("0.40")),
+                ("separator_temp_k", self.CHANNELS[2], Decimal("0.15")),
+                ("flow_kg_min", self.CHANNELS[3], Decimal("0.10")),
+            ):
+                z = self._intrinsic_z_score(attr_name, getattr(reading, attr_name))
+                deviation_sq += coeff * z * z
+            raw_logit = -Decimal("0.5") * deviation_sq
+            if raw_logit <= Decimal(INTRINSIC_CONFIDENCE_FLOOR):
+                return Decimal(0)
+            return raw_logit.exp().quantize(INTRINSIC_CONFIDENCE_QUANTUM)
+
+    def _intrinsic_z_score(self, channel_attr: str, value: float) -> Decimal:
+        """Standardize one channel value against the fixed physical design anchors."""
+        anchors = {
+            "co2_density_kg_m3": (Decimal("780.0"), Decimal("12.0")),
+            "pressure_mpa": (Decimal("25.0"), Decimal("2.0")),
+            "separator_temp_k": (Decimal("318.0"), Decimal("3.0")),
+            "flow_kg_min": (Decimal("4.2"), Decimal("0.5")),
+        }
+        anchor, scale = anchors[channel_attr]
+        with localcontext() as ctx:
+            ctx.prec = PRECISION_DIGITS
+            return (Decimal(repr(float(value))) - anchor) / scale
+
+    def intrinsic_confidence_factors(
+        self,
+        readings: Sequence[VesselReading],
+    ) -> Mapping[str, Decimal]:
+        """Map every active sample id to its deterministic intrinsic confidence factor."""
+        return {
+            reading.sample_id: self.intrinsic_confidence_factor(reading)
+            for reading in readings
+            if reading.active and not reading.is_padding and not reading.is_purge
+        }

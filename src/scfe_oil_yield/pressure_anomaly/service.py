@@ -18,6 +18,14 @@ from .contracts import (
 EXP_UNDERFLOW_LIMIT = -700.0
 MAD_SCALE_CONSISTENCY = 1.4826
 MIN_SCALE_FLOOR = 1e-6
+# Fixed physical operating envelope used by the shard-invariant intrinsic arbitration path.
+# Anchors are derived from the telemetry design baselines (~25 MPa / ~318 K) so that a
+# vessel's attenuation depends only on its own readings, never on which other vessels or
+# shards happen to share the same request.
+INTRINSIC_PRESSURE_ANCHOR_MPA = 25.0
+INTRINSIC_PRESSURE_SCALE_MPA = 2.0
+INTRINSIC_TEMP_ANCHOR_K = 318.0
+INTRINSIC_TEMP_SCALE_K = 4.0
 
 
 class PressureAnomalyArbiter:
@@ -219,6 +227,145 @@ class PressureAnomalyArbiter:
             extra = 0.1 * sol_penalty.get(vid, 0.0)
             dev_by_vessel[vid] = combined_dev
             raw_scores[vid] = -(combined_dev + extra)
+
+        trust_weights = self.normalize_extreme_scores(raw_scores)
+        verdicts: list[VesselAnomalyVerdict] = list(stale_verdicts)
+        attenuation_map: dict[str, float] = {vid: 0.0 for vid in rejected_stale}
+        quarantined: list[str] = []
+
+        for vid in sorted(fresh_vessels):
+            dev = dev_by_vessel[vid]
+            status, atten, reason = self._vessel_attenuation(dev)
+            max_rev = max(item.revision for item in fresh_vessels[vid])
+            if record_watermarks and status != "quarantined":
+                self._vessel_revision_watermark[vid] = max(
+                    self._vessel_revision_watermark.get(vid, 0), max_rev
+                )
+            if status == "quarantined":
+                quarantined.append(vid)
+            attenuation_map[vid] = atten
+            verdicts.append(
+                VesselAnomalyVerdict(
+                    vessel_id=vid,
+                    status=status,
+                    robust_deviation=dev,
+                    raw_surge_score=raw_scores[vid],
+                    normalized_trust_weight=trust_weights.get(vid, 0.0),
+                    attenuation_factor=atten,
+                    max_revision=max_rev,
+                    reason=reason,
+                )
+            )
+
+        verdicts.sort(key=lambda item: item.vessel_id)
+        return AnomalyArbitrationReport(
+            active_generation=self._active_generation,
+            min_calibration_epoch=self._min_calibration_epoch,
+            verdicts=tuple(verdicts),
+            attenuation_by_vessel=attenuation_map,
+            quarantined_vessels=tuple(sorted(quarantined)),
+            rejected_stale_vessels=tuple(sorted(rejected_stale)),
+            trust_weight_sum=math.fsum(trust_weights.values()),
+        )
+
+    def evaluate_vessels_intrinsic(
+        self,
+        readings: Sequence[VesselReading],
+        submission_generation: int | None = None,
+        record_watermarks: bool = True,
+    ) -> AnomalyArbitrationReport:
+        """Arbitrate vessels against fixed physical envelopes.
+
+        The verdict for a vessel is a pure function of its own readings, so splitting the
+        same logical batch into arbitrary shards (or interleaving it with overlapping
+        batches) yields exactly the same per-vessel attenuation as the full batch. Fleet
+        relative-median arbitration remains available via :meth:`evaluate_vessels`.
+        """
+        if submission_generation is not None and submission_generation < self._active_generation:
+            stale_vessels = tuple(sorted({r.vessel_id for r in readings}))
+            verdicts = tuple(
+                VesselAnomalyVerdict(
+                    vessel_id=vid,
+                    status="rejected_stale",
+                    robust_deviation=0.0,
+                    raw_surge_score=-1000.0,
+                    normalized_trust_weight=0.0,
+                    attenuation_factor=0.0,
+                    max_revision=0,
+                    reason=(
+                        f"stale_generation: got={submission_generation}, "
+                        f"fence={self._active_generation}"
+                    ),
+                )
+                for vid in stale_vessels
+            )
+            return AnomalyArbitrationReport(
+                active_generation=self._active_generation,
+                min_calibration_epoch=self._min_calibration_epoch,
+                verdicts=verdicts,
+                attenuation_by_vessel={vid: 0.0 for vid in stale_vessels},
+                quarantined_vessels=(),
+                rejected_stale_vessels=stale_vessels,
+                trust_weight_sum=0.0,
+            )
+
+        active = [
+            r for r in readings if r.active and not r.is_padding and not r.is_purge
+        ]
+        by_vessel: dict[str, list[VesselReading]] = {}
+        for item in active:
+            by_vessel.setdefault(item.vessel_id, []).append(item)
+
+        if not by_vessel:
+            return AnomalyArbitrationReport(
+                active_generation=self._active_generation,
+                min_calibration_epoch=self._min_calibration_epoch,
+                verdicts=(),
+                attenuation_by_vessel={},
+                quarantined_vessels=(),
+                rejected_stale_vessels=(),
+                trust_weight_sum=0.0,
+            )
+
+        fresh_vessels: dict[str, list[VesselReading]] = {}
+        stale_verdicts: list[VesselAnomalyVerdict] = []
+        rejected_stale: list[str] = []
+        for vessel_id in sorted(by_vessel):
+            items = by_vessel[vessel_id]
+            max_rev = max(item.revision for item in items)
+            min_epoch = min(item.calibration_epoch for item in items)
+            prev_rev = self._vessel_revision_watermark.get(vessel_id, 0)
+            if min_epoch < self._min_calibration_epoch or max_rev < prev_rev:
+                rejected_stale.append(vessel_id)
+                stale_verdicts.append(
+                    VesselAnomalyVerdict(
+                        vessel_id=vessel_id,
+                        status="rejected_stale",
+                        robust_deviation=0.0,
+                        raw_surge_score=-1000.0,
+                        normalized_trust_weight=0.0,
+                        attenuation_factor=0.0,
+                        max_revision=max_rev,
+                        reason="stale_revision_or_epoch",
+                    )
+                )
+            else:
+                fresh_vessels[vessel_id] = items
+
+        raw_scores: dict[str, float] = {}
+        dev_by_vessel: dict[str, float] = {}
+        for vid in sorted(fresh_vessels):
+            items = fresh_vessels[vid]
+            p_med = statistics.median([r.pressure_mpa for r in items])
+            t_med = statistics.median([r.separator_temp_k for r in items])
+            p_dev = abs(p_med - INTRINSIC_PRESSURE_ANCHOR_MPA) / INTRINSIC_PRESSURE_SCALE_MPA
+            t_dev = abs(t_med - INTRINSIC_TEMP_ANCHOR_K) / INTRINSIC_TEMP_SCALE_K
+            combined_dev = (
+                self._policy.pressure_weight * p_dev
+                + self._policy.temp_weight * t_dev
+            )
+            dev_by_vessel[vid] = combined_dev
+            raw_scores[vid] = -combined_dev
 
         trust_weights = self.normalize_extreme_scores(raw_scores)
         verdicts: list[VesselAnomalyVerdict] = list(stale_verdicts)

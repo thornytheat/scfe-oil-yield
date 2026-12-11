@@ -1,4 +1,4 @@
-"""Contracts for SQLite WAL extraction epoch ledger and rollback auditing."""
+"""Typed contracts for SQLite WAL extraction epoch ledger and rollback auditing."""
 
 from __future__ import annotations
 
@@ -117,3 +117,48 @@ class RollbackResult:
     restored_yield_sum_str: str
     restored_weight_sum_str: str
     restored_sample_count: int
+
+
+@dataclass(frozen=True)
+class StagedBatchRecord:
+    """Open multi-shard reporting batch whose pieces have not yet been booked."""
+
+    batch_id: str
+    window_cutoff_ms: int
+    created_at_ms: int
+    updated_at_ms: int
+    staged_count: int
+
+
+@dataclass(frozen=True)
+class StagedReadingRecord:
+    """Canonical latest-revision reading held inside an open staged batch."""
+
+    batch_id: str
+    sample_id: str
+    vessel_id: str
+    sample_ts_ms: int
+    revision: int
+    payload_json: str
+
+
+@dataclass(frozen=True)
+class ReceiptRecord:
+    """Persisted terminal response for an idempotency key, replayed verbatim."""
+
+    idempotency_key: str
+    kind: str
+    batch_id: str
+    status_code: int
+    response_json: str
+    created_at_ms: int
+
+
+@dataclass(frozen=True)
+class ModelStateRecord:
+    """Persisted terpene model weights and step index for crash-safe replay."""
+
+    generation: int
+    step_index: int
+    weights_json: str
+    updated_at_ms: int
