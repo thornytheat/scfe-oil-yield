@@ -1,0 +1,92 @@
+{
+  "run_id": "scfe-lav-20260401",
+  "botanical": "lavandula_angustifolia",
+  "window_cutoff_ms": 1711958460000,
+  "calibration_epoch": 1,
+  "readings": [
+    {
+      "sample_id": "lav-k01-001",
+      "vessel_id": "kettle-01",
+      "sample_ts_ms": 1711958410000,
+      "co2_density_kg_m3": 782.45,
+      "pressure_mpa": 24.82,
+      "separator_temp_k": 318.15,
+      "flow_kg_min": 4.25,
+      "oil_yield_pct": 1.842,
+      "feedstock_kg": 18.5,
+      "is_purge": false,
+      "is_padding": false,
+      "active": true
+    },
+    {
+      "sample_id": "lav-k01-002",
+      "vessel_id": "kettle-01",
+      "sample_ts_ms": 1711958420000,
+      "co2_density_kg_m3": 786.10,
+      "pressure_mpa": 25.10,
+      "separator_temp_k": 318.60,
+      "flow_kg_min": 4.30,
+      "oil_yield_pct": 1.905,
+      "feedstock_kg": 18.5,
+      "is_purge": false,
+      "is_padding": false,
+      "active": true
+    },
+    {
+      "sample_id": "lav-k02-001",
+      "vessel_id": "kettle-02",
+      "sample_ts_ms": 1711958430000,
+      "co2_density_kg_m3": 779.80,
+      "pressure_mpa": 24.55,
+      "separator_temp_k": 317.90,
+      "flow_kg_min": 4.18,
+      "oil_yield_pct": 1.798,
+      "feedstock_kg": 19.0,
+      "is_purge": false,
+      "is_padding": false,
+      "active": true
+    },
+    {
+      "sample_id": "lav-k02-002",
+      "vessel_id": "kettle-02",
+      "sample_ts_ms": 1711958440000,
+      "co2_density_kg_m3": 784.35,
+      "pressure_mpa": 24.95,
+      "separator_temp_k": 318.40,
+      "flow_kg_min": 4.22,
+      "oil_yield_pct": 1.874,
+      "feedstock_kg": 19.0,
+      "is_purge": false,
+      "is_padding": false,
+      "active": true
+    },
+    {
+      "sample_id": "lav-k01-purge",
+      "vessel_id": "kettle-01",
+      "sample_ts_ms": 1711958445000,
+      "co2_density_kg_m3": 120.00,
+      "pressure_mpa": 5.20,
+      "separator_temp_k": 302.00,
+      "flow_kg_min": 0.40,
+      "oil_yield_pct": 9.999,
+      "feedstock_kg": 18.5,
+      "is_purge": true,
+      "is_padding": false,
+      "active": true
+    },
+    {
+      "sample_id": "lav-k03-future",
+      "vessel_id": "kettle-03",
+      "sample_ts_ms": 1711958495000,
+      "co2_density_kg_m3": 810.00,
+      "pressure_mpa": 28.00,
+      "separator_temp_k": 321.00,
+      "flow_kg_min": 4.80,
+      "oil_yield_pct": 2.450,
+      "feedstock_kg": 20.0,
+      "is_purge": false,
+      "is_padding": false,
+      "active": true
+    }
+  ]
+}

@@ -1,0 +1,78 @@
+{
+  "run_id": "scfe-cit-20260402",
+  "botanical": "citrus_bergamia",
+  "window_cutoff_ms": 1712044860000,
+  "calibration_epoch": 1,
+  "readings": [
+    {
+      "sample_id": "cit-k03-001",
+      "vessel_id": "kettle-03",
+      "sample_ts_ms": 1712044810000,
+      "co2_density_kg_m3": 692.15,
+      "pressure_mpa": 18.40,
+      "separator_temp_k": 313.20,
+      "flow_kg_min": 3.85,
+      "oil_yield_pct": 2.310,
+      "feedstock_kg": 22.0,
+      "is_purge": false,
+      "is_padding": false,
+      "active": true
+    },
+    {
+      "sample_id": "cit-k03-002",
+      "vessel_id": "kettle-03",
+      "sample_ts_ms": 1712044820000,
+      "co2_density_kg_m3": 695.40,
+      "pressure_mpa": 18.75,
+      "separator_temp_k": 313.55,
+      "flow_kg_min": 3.92,
+      "oil_yield_pct": 2.365,
+      "feedstock_kg": 22.0,
+      "is_purge": false,
+      "is_padding": false,
+      "active": true
+    },
+    {
+      "sample_id": "cit-k04-001",
+      "vessel_id": "kettle-04",
+      "sample_ts_ms": 1712044830000,
+      "co2_density_kg_m3": 689.90,
+      "pressure_mpa": 18.20,
+      "separator_temp_k": 312.95,
+      "flow_kg_min": 3.80,
+      "oil_yield_pct": 2.275,
+      "feedstock_kg": 21.5,
+      "is_purge": false,
+      "is_padding": false,
+      "active": true
+    },
+    {
+      "sample_id": "cit-k05-surge",
+      "vessel_id": "kettle-05",
+      "sample_ts_ms": 1712044835000,
+      "co2_density_kg_m3": 945.00,
+      "pressure_mpa": 44.50,
+      "separator_temp_k": 348.00,
+      "flow_kg_min": 7.90,
+      "oil_yield_pct": 6.850,
+      "feedstock_kg": 21.5,
+      "is_purge": false,
+      "is_padding": false,
+      "active": true
+    },
+    {
+      "sample_id": "cit-k04-pad",
+      "vessel_id": "kettle-04",
+      "sample_ts_ms": 1712044840000,
+      "co2_density_kg_m3": 0.0,
+      "pressure_mpa": 0.0,
+      "separator_temp_k": 0.0,
+      "flow_kg_min": 0.0,
+      "oil_yield_pct": 0.0,
+      "feedstock_kg": 0.0,
+      "is_purge": false,
+      "is_padding": true,
+      "active": false
+    }
+  ]
+}
